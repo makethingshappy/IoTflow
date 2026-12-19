@@ -63,12 +63,31 @@ import time
 
 class IotDriver:
 
+    @staticmethod
+    def _normalise_host_pins(gpio_host_pins):
+        """Return a {int channel: int pin} map, tolerating str keys/values."""
+        result = {}
+        if not gpio_host_pins:
+            return result
+        try:
+            items = gpio_host_pins.items()
+        except AttributeError:
+            return result
+        for key, pin in items:
+            try:
+                result[int(key)] = int(pin)
+            except (TypeError, ValueError):
+                continue
+        return result
+
     def __init__(self, bus_id, sda_pin, scl_pin, device_address, gpio_host_pins, pin_config, hardware_mode,
                  iso1211_channels=None, nsleep_pin=None, octal3_channels=None):
 
         self.device_address = device_address
         self.i2c = None
-        self.gpio_host_pins = gpio_host_pins
+        # Forge JSON and EEPROM unpack use string keys ("1".."8").
+        # Channel arithmetic below requires integer host-pin / channel numbers.
+        self.gpio_host_pins = self._normalise_host_pins(gpio_host_pins)
         self.hardware_mode = hardware_mode
         self.pin_config = pin_config  # pin_config: 1 means input, 0 means output (LOGICAL channel map)
         self.output_pin_state = 0b11111111  # All relays off initially

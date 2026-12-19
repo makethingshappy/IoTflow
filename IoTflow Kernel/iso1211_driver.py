@@ -220,9 +220,9 @@ class Iso1211Driver:
         """
         valid_specs = []
         if not channels:
-            print("ISO1211: no channels provided; nothing to de-assert.")
             return valid_specs
 
+        sampled_mode_seen = False
         for ch in channels:
             try:
                 if int(ch.get("channel_type")) != ISO1211_CHANNEL_TYPE:
@@ -230,6 +230,7 @@ class Iso1211Driver:
             except (TypeError, ValueError):
                 continue
 
+            sampled_mode_seen = True
             ch_num = ch.get("channel_number")
             fgnd_gpio = ch.get("fgnd_gpio")
 
@@ -254,8 +255,10 @@ class Iso1211Driver:
                   "channel '{}'.".format(fgnd_pin_num, ch.get("name", "?")))
             valid_specs.append((ch, fgnd_pin))
 
-        print("ISO1211: startup safety complete - {} FGND pin(s) de-asserted."
-              .format(len(valid_specs)))
+        # Stay quiet on modules that have no sampled-mode ISO1211 channels.
+        if sampled_mode_seen:
+            print("ISO1211: startup safety complete - {} FGND pin(s) de-asserted."
+                  .format(len(valid_specs)))
         return valid_specs
 
     def _build_channels(self, valid_specs):
@@ -437,6 +440,8 @@ class Iso1211Driver:
         return {ch["channel_number"]: ch["error"] for ch in self.channels}
 
     def print_channel_configs(self):
+        if not self.channels:
+            return
         print("\n=== ISO1211 Sampled-Mode Channel Configuration ===")
         print("t_settle = {} ms".format(self.t_settle_ms))
         for ch in self.channels:
