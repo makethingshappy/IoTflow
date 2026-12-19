@@ -31,11 +31,18 @@
 
  Author: Arshia Keshvari
  Role: Independent Developer, Engineer, and Project Author
- Last Updated: 2026/06/20
+ Last Updated: 2026/12/19
 ==============================================================
 """
 
 import struct
+
+# Legacy GPIO host pins were packed as two 4-bit values per byte, which
+# cannot represent GPIO numbers above 15 (for example GP18 became GP2).
+# New payloads keep that 4-byte nibble block so older firmware can still
+# read the rest of the config, then append a full-byte GPIO map.
+GPIO_EXT_MAGIC = b"GP"
+GPIO_HOST_PIN_COUNT = 8
 
 # ----------------------------
 # Helpers
@@ -52,6 +59,63 @@ def unpack_string(buf: bytes, offset: int):
     length = buf[offset]
     s = buf[offset+1:offset+1+length].decode("utf-8")
     return s, offset+1+length
+
+
+def _gpio_host_pin_value(pins, host_pin):
+    """Read a host-pin GPIO from int or str keys (Forge JSON uses strings)."""
+    if str(host_pin) in pins:
+        return int(pins[str(host_pin)])
+    return int(pins[host_pin])
+
+
+def _pack_legacy_gpio_nibbles(pins) -> bytes:
+    """Pack 8 host GPIOs as 4 bytes of 4-bit values (legacy EEPROM format)."""
+    out = bytearray()
+    for i in range(0, GPIO_HOST_PIN_COUNT, 2):
+        high = _gpio_host_pin_value(pins, i + 1) & 0x0F
+        low = _gpio_host_pin_value(pins, i + 2) & 0x0F
+        out.append((high << 4) | low)
+    return bytes(out)
+
+
+def _pack_full_gpio_bytes(pins) -> bytes:
+    """Pack 8 host GPIOs as one byte each (GPIO 0-255)."""
+    out = bytearray()
+    for i in range(1, GPIO_HOST_PIN_COUNT + 1):
+        out.append(_gpio_host_pin_value(pins, i) & 0xFF)
+    return bytes(out)
+
+
+def _unpack_legacy_gpio_nibbles(buf: bytes, offset: int):
+    """Unpack the original 4-byte / 4-bit GPIO host-pin block."""
+    gpio = {}
+    for i in range(0, GPIO_HOST_PIN_COUNT, 2):
+        packed = buf[offset]
+        offset += 1
+        gpio[str(i + 1)] = (packed >> 4) & 0x0F
+        gpio[str(i + 2)] = packed & 0x0F
+    return gpio, offset
+
+
+def _unpack_gpio_extension(buf: bytes, offset: int):
+    """
+    Read the optional full-byte GPIO trailer written by current firmware.
+
+    Returns (gpio_map or None, new_offset). Older EEPROM payloads have no
+    trailer, so the caller keeps the legacy 4-bit values.
+    """
+    magic_len = len(GPIO_EXT_MAGIC)
+    needed = magic_len + GPIO_HOST_PIN_COUNT
+    if offset + needed > len(buf):
+        return None, offset
+    if buf[offset:offset + magic_len] != GPIO_EXT_MAGIC:
+        return None, offset
+    offset += magic_len
+    gpio = {}
+    for i in range(1, GPIO_HOST_PIN_COUNT + 1):
+        gpio[str(i)] = buf[offset]
+        offset += 1
+    return gpio, offset
 
 # ----------------------------
 # Serializer (optimized)
@@ -137,10 +201,9 @@ def pack_config(cfg: dict) -> bytes:
     # Pack eeprom_size as 2-byte unsigned (big-endian) to support sizes >255
     out += struct.pack(">H", int(hw.get("eeprom_size", 0)))
 
-    # GPIO pins (pack 2 per byte, 4 bits each if pins <= 15)
-    for i in range(0, 8, 2):
-        packed = ((hw["gpio_host_pins"][str(i+1)] & 0x0F) << 4) | (hw["gpio_host_pins"][str(i+2)] & 0x0F)
-        out += struct.pack("B", packed)
+    # GPIO pins (legacy: pack 2 per byte, 4 bits each)
+    gpio_pins = hw["gpio_host_pins"]
+    out += _pack_legacy_gpio_nibbles(gpio_pins)
 
     # ADC addresses
     adc_addrs = hw.get("adc_i2c_addrs", [])
@@ -153,6 +216,11 @@ def pack_config(cfg: dict) -> bytes:
 
     # pin config + status interval (1 byte interval)
     out += struct.pack("BB", int(cfg["pin_config"], 2), min(cfg["status_update_interval_s"], 255))
+
+    # Full-byte GPIO map so host pins above 15 (AP6/AP7 = GP18/GP19) round-trip.
+    # Appended after the legacy payload so older unpackers ignore it.
+    out += GPIO_EXT_MAGIC
+    out += _pack_full_gpio_bytes(gpio_pins)
 
     return bytes(out)
 
@@ -235,12 +303,8 @@ def unpack_config(buf: bytes) -> dict:
     # eeprom_size stored as 2-byte unsigned big-endian
     eeprom_size = struct.unpack_from(">H", buf, offset)[0]; offset += 2
 
-    # GPIO unpack (2 per byte)
-    gpio = {}
-    for i in range(0, 8, 2):
-        packed = buf[offset]; offset += 1
-        gpio[str(i+1)] = (packed >> 4) & 0x0F
-        gpio[str(i+2)] = packed & 0x0F
+    # GPIO unpack (legacy 2 per byte, 4 bits each)
+    gpio, offset = _unpack_legacy_gpio_nibbles(buf, offset)
 
     # ADC addresses
     num_adcs = buf[offset]; offset += 1
@@ -270,5 +334,10 @@ def unpack_config(buf: bytes) -> dict:
     pin_cfg, status_int = struct.unpack_from("BB", buf, offset); offset += 2
     cfg["pin_config"] = "0b" + "{:08b}".format(pin_cfg)
     cfg["status_update_interval_s"] = status_int
+
+    # Prefer the full-byte GPIO trailer when present (configs saved after this fix).
+    gpio_ext, offset = _unpack_gpio_extension(buf, offset)
+    if gpio_ext is not None:
+        cfg["hardware"]["gpio_host_pins"] = gpio_ext
 
     return cfg
