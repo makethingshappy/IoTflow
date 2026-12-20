@@ -50,7 +50,7 @@ import config
 from iot_driver import IotDriver
 from mqtt_manager import MqttManager
 from EEPROM_driver import EEPROM
-from config_serializer import pack_config, unpack_config
+from config_serializer import COMBO2, DEFAULT_MUX_SETTLE_MS, pack_config, unpack_config, resolve_adc_type
 from analog_driver import AnalogDriver
 from iso1211_driver import Iso1211Driver
 
@@ -71,12 +71,25 @@ os.dupterm(None, 0)
 START_MARKER = "<START>"
 END_MARKER = "<END>"
 
+
+def _configured_digital_inputs(channels, pin_config):
+    """Zero-based direct inputs only. Sampled ISO1211 inputs have their own driver."""
+    inputs = set()
+    for channel in channels:
+        if channel.get('channel_type') not in ('1', 1):
+            continue
+        index = int(channel['channel_number'])
+        if 0 <= index < 8 and pin_config & (1 << index):
+            inputs.add(index)
+    return sorted(inputs)
+
+
 driver = None
 analog_driver = None
 iso1211_driver = None
 mqtt = None
 eeprom = None
-last_input_state = -1
+last_input_state = None
 last_analog_values = {}  # Track last published analog values for deadband filtering
 buffer = ''
 config_dict = {
@@ -94,9 +107,19 @@ config_dict = {
     'I2C_DEVICE_ADDR': config.I2C_DEVICE_ADDR,
     'GPIO_HOST_PINS': config.GPIO_HOST_PINS,
     'PIN_CONFIG': config.PIN_CONFIG,
+    'DIGITAL_INPUT_CHANNELS': _configured_digital_inputs(config.CHANNELS, config.PIN_CONFIG),
     'STATUS_UPDATE_INTERVAL_S': config.STATUS_UPDATE_INTERVAL_S,
-    'ADC_I2C_ADDRS': [hex(addr) for addr in config.ADC_I2C_ADDRS],
-    'ADC_SAMPLING_RATE': config.ADC_SAMPLING_RATE,
+    'HARDWARE': {
+        'adc_i2c_addrs': [hex(addr) for addr in config.ADC_I2C_ADDRS],
+        'adc_sampling_rate': config.ADC_SAMPLING_RATE,
+        'adc_type': getattr(config, 'ADC_TYPE', None),
+        'mux_settle_ms': getattr(config, 'MUX_SETTLE_MS', DEFAULT_MUX_SETTLE_MS),
+        'gpio_host_pins': config.GPIO_HOST_PINS,
+        'mode': config.HARDWARE_MODE,
+        'i2c_sda_pin': config.I2C_SDA_PIN,
+        'i2c_scl_pin': config.I2C_SCL_PIN,
+        'i2c_device_addr': hex(config.I2C_DEVICE_ADDR),
+    },
     'channels': config.CHANNELS,
 }
 
@@ -154,6 +177,54 @@ def _host_pin_lookup(host_pins, position):
     return host_pins.get(str(position))
 
 
+def _is_combo2():
+    return (config_dict.get('MEZZANINE_TYPE') or '').strip() == COMBO2
+
+
+def _validate_combo2(hw, pin_config, channels):
+    """Reject unsafe pin ownership before writing EEPROM or configuring any outputs."""
+    from mcp3421 import MCP3421
+    resolve_adc_type(COMBO2, hw.get('adc_type'))
+    if pin_config != 0x0F or hw['mode'] not in ('gpio', 'i2c'):
+        raise ValueError("Invalid Combo2 output configuration")
+    if hw['mode'] == 'i2c':
+        addr = int(hw['i2c_device_addr'], 16)
+        if not (0x20 <= addr <= 0x27 or 0x38 <= addr <= 0x3F):
+            raise ValueError("Invalid TCA9534/A address")
+    rate = hw.get('adc_sampling_rate', 4)
+    if hw.get('adc_i2c_addrs') != ['0x68'] or type(rate) is not int or rate not in MCP3421.RATES:
+        raise ValueError("Invalid MCP3421 address or rate")
+    settle = hw.get('mux_settle_ms', DEFAULT_MUX_SETTLE_MS)
+    if type(settle) is not int or not 0 <= settle <= 65535:
+        raise ValueError("Invalid mux settling time")
+    pins = [hw['i2c_sda_pin'], hw['i2c_scl_pin']]
+    for position in range(3, 9 if hw['mode'] == 'gpio' else 5):
+        pins.append(int(_host_pin_lookup(hw['gpio_host_pins'], position)))
+    if len(set(pins)) != len(pins) or min(pins) < 0 or max(pins) > 255:
+        raise ValueError("Invalid or conflicting Combo2 GPIOs")
+    if sorted(ch['channel_number'] for ch in channels) != list(range(8)):
+        raise ValueError("Combo2 requires eight unique channels")
+    for ch in channels:
+        analog = ch['channel_number'] < 4
+        if int(ch['channel_type']) != (2 if analog else 1):
+            raise ValueError("Invalid Combo2 channel role")
+        if analog:
+            if int(ch['measurement_range'], 2) not in (1, 2, 3, 33, 34, 35):
+                raise ValueError("Invalid Combo2 measurement range")
+            if not (abs(ch.get('adc_hardware_gain', 0.2048) - 0.2048) < 1e-7 and
+                    abs(ch.get('shunt_resistance', 0.249) - 0.249) < 1e-7):
+                raise ValueError("Invalid Combo2 gain or shunt")
+
+
+def _initialize_analog_driver(i2c):
+    """Create a fresh ADC driver from the active hardware and channel settings."""
+    return AnalogDriver(i2c, {
+        'mezzanine_type': config_dict['MEZZANINE_TYPE'],
+        'channels': config_dict['channels'],
+        'hardware': config_dict['HARDWARE'],
+    })
+
+
 def _octal3_gpio_and_nsleep(host_pins):
     """
     Translate host-pin table (position 1-8 -> MCU GPIO) into the
@@ -172,12 +243,18 @@ def _octal3_gpio_and_nsleep(host_pins):
     return gpio_host_pins, nsleep_pin
 
 
-def _iot_driver_kwargs(iso1211_channel_numbers):
+def _build_iot_driver_kwargs(iso1211_channel_numbers):
     """Build shared IotDriver constructor kwargs, including latching hybrid when applicable."""
     gpio_host_pins = config_dict['GPIO_HOST_PINS']
     nsleep_pin = None
     octal3_channels = None
-    if _uses_latching_relays():
+    if _is_combo2():
+        # IotDriver creates a Pin for every GPIO entry. AP2/AP3 belong only
+        # to the mux; AP0/AP1 aren't digital inputs on this mezzanine.
+        gpio_host_pins = {
+            pos: _host_pin_lookup(gpio_host_pins, pos) for pos in range(5, 9)
+        } if config_dict['HARDWARE_MODE'] == 'gpio' else {}
+    elif _uses_latching_relays():
         gpio_host_pins, nsleep_pin = _octal3_gpio_and_nsleep(gpio_host_pins)
         octal3_channels = _octal3_channels_from_pin_config(config_dict['PIN_CONFIG'])
     return {
@@ -239,65 +316,77 @@ def restore_octal3_output_states(publish=True):
         print("Restored Octal3 output states from EEPROM:", hex(bitmask))
 
 
-def update_config(new_config):
-    """Update config_dict and reinitialize driver/mqtt."""
-    global driver, mqtt, config_dict, analog_driver, iso1211_driver
-    try:
-        # Build hardware dict for AnalogDriver
-        hardware_config = {
-            'adc_i2c_addrs': new_config['hardware'].get('adc_i2c_addrs', []),
-            'adc_sampling_rate': new_config['hardware'].get('adc_sampling_rate', 128),
-        }
-        
-        # Update config_dict       
-        config_dict.update({
-            'MEZZANINE_TYPE': new_config.get('mezzanine_type', ''),
-            'WIFI_SSID': new_config['network']['wifi_ssid'],
-            'WIFI_PASSWORD': new_config['network']['wifi_password'],
-            'MQTT_BROKER': new_config['mqtt']['broker'],
-            'MQTT_PORT': new_config['mqtt']['port'],
-            'MQTT_CLIENT_ID': new_config['mqtt']['client_id'],
-            'MQTT_BASE_TOPIC': new_config['mqtt']['base_topic'],
-            'HARDWARE_MODE': new_config['hardware']['mode'],
-            'I2C_BUS_ID': new_config['hardware']['i2c_bus_id'],
-            'I2C_SDA_PIN': new_config['hardware']['i2c_sda_pin'],
-            'I2C_SCL_PIN': new_config['hardware']['i2c_scl_pin'],
-            'I2C_DEVICE_ADDR': int(new_config['hardware']['i2c_device_addr'], 16),
-            'GPIO_HOST_PINS': new_config['hardware']['gpio_host_pins'],
-            'PIN_CONFIG': int(new_config['pin_config'], 2),
-            'STATUS_UPDATE_INTERVAL_S': new_config['status_update_interval_s'],
-            'ADC_I2C_ADDRS': new_config['hardware'].get('adc_i2c_addrs', []),
-            'ADC_SAMPLING_RATE': new_config['hardware'].get('adc_sampling_rate', 128),
-            'channels': new_config.get('channels', []),
-            'HARDWARE': hardware_config,
-        })
+def _build_runtime_config(new_config):
+    """Convert a restored Forge configuration to runtime settings without touching hardware."""
+    hardware = new_config['hardware']
+    network = new_config['network']
+    mqtt_config = new_config['mqtt']
+    mezzanine = new_config.get('mezzanine_type', '')
+    pin_config = int(new_config['pin_config'], 2)
+    channels = new_config.get('channels', [])
+    if mezzanine.strip() == COMBO2:
+        _validate_combo2(hardware, pin_config, channels)
+    return {
+        'MEZZANINE_TYPE': mezzanine,
+        'WIFI_SSID': network['wifi_ssid'],
+        'WIFI_PASSWORD': network['wifi_password'],
+        'MQTT_BROKER': mqtt_config['broker'],
+        'MQTT_PORT': mqtt_config['port'],
+        'MQTT_CLIENT_ID': mqtt_config['client_id'],
+        'MQTT_BASE_TOPIC': mqtt_config['base_topic'],
+        'HARDWARE_MODE': hardware['mode'],
+        'I2C_BUS_ID': hardware['i2c_bus_id'],
+        'I2C_SDA_PIN': hardware['i2c_sda_pin'],
+        'I2C_SCL_PIN': hardware['i2c_scl_pin'],
+        'I2C_DEVICE_ADDR': int(hardware['i2c_device_addr'], 16),
+        'GPIO_HOST_PINS': hardware['gpio_host_pins'],
+        'PIN_CONFIG': pin_config,
+        'DIGITAL_INPUT_CHANNELS': _configured_digital_inputs(channels, pin_config),
+        'STATUS_UPDATE_INTERVAL_S': new_config['status_update_interval_s'],
+        'channels': channels,
+        'HARDWARE': hardware,
+    }
 
-        # Reinitialize I2C
-        i2c = machine.I2C(
-            config_dict['I2C_BUS_ID'],
-            scl=machine.Pin(config_dict['I2C_SCL_PIN']),
-            sda=machine.Pin(config_dict['I2C_SDA_PIN']),
-            freq=400000
-        )
+
+def _initialize_i2c():
+    """Open the bus using the currently selected runtime settings."""
+    return machine.I2C(
+        config_dict['I2C_BUS_ID'],
+        scl=machine.Pin(config_dict['I2C_SCL_PIN']),
+        sda=machine.Pin(config_dict['I2C_SDA_PIN']),
+        freq=400000
+    )
+
+
+def update_config(new_config):
+    """Apply the new settings and immediately reinitialize drivers and MQTT."""
+    global driver, mqtt, analog_driver, iso1211_driver, last_input_state
+    try:
+        runtime_config = _build_runtime_config(new_config)
+        if _is_combo2():
+            if (runtime_config['MEZZANINE_TYPE'].strip() == COMBO2 and
+                    config_dict['HARDWARE_MODE'] == 'i2c' and
+                    runtime_config['HARDWARE_MODE'] == 'gpio' and driver and driver.i2c):
+                # AP4–AP7 share the expander lines. Release the previous I2C
+                # owner's outputs before handing them to the MCU GPIO driver.
+                driver.i2c.writeto(driver.device_address, bytes([driver.CONFIG_REGISTER, 0xFF]))
+            # Release the previous MCU outputs before changing pin ownership.
+            positions = range(3, 9 if config_dict['HARDWARE_MODE'] == 'gpio' else 5)
+            for pos in positions:
+                machine.Pin(int(_host_pin_lookup(config_dict['GPIO_HOST_PINS'], pos)), machine.Pin.IN)
+            analog_driver = None
+        
+        config_dict.update(runtime_config)
+        last_input_state = None
+        i2c = _initialize_i2c()
         
         iso1211_channel_numbers = _build_iso1211_channel_set(config_dict.get('channels', []))
 
         # Reinitialize IotDriver
-        driver = IotDriver(**_iot_driver_kwargs(iso1211_channel_numbers))
+        driver = IotDriver(**_build_iot_driver_kwargs(iso1211_channel_numbers))
         restore_octal3_output_states(publish=False)
         
-        # Build config for AnalogDriver with required fields
-        analog_config = {
-            'mezzanine_type': new_config.get('mezzanine_type', ''),
-            'channels': config_dict.get('channels', []),
-            'hardware': {
-                'adc_i2c_addrs': config_dict.get('ADC_I2C_ADDRS', []),
-                'adc_sampling_rate': config_dict.get('ADC_SAMPLING_RATE', 128),
-            }
-        }
-        
-        # Reinitialize AnalogDriver
-        analog_driver = AnalogDriver(i2c, analog_config)
+        analog_driver = _initialize_analog_driver(i2c)
 
         # Reinitialize ISO1211 sampled-mode DI driver.
         # SAFETY: constructing this de-asserts every fgnd_gpio (TLP188 OFF) first.
@@ -339,6 +428,8 @@ def handle_mqtt_command(topic, msg):
         if len(parts) >= 3 and parts[-1] == "set" and parts[-3] == "output":
             channel_str = parts[-2]
             channel = int(channel_str)
+            if _is_combo2() and not 5 <= channel <= 8:
+                return
             state = bool(int(msg_str))
             if DEBUG:
                 print(f"Received MQTT command for channel {channel}: {state}")
@@ -354,17 +445,18 @@ def handle_mqtt_command(topic, msg):
             print(f"Error parsing MQTT command: {e}")
 
 def check_and_publish_inputs():
-    """Reads input states and publishes them if they have changed."""
+    """Publish configured direct inputs when one of their states changes."""
     global last_input_state
-    if not driver:
+    input_channels = config_dict['DIGITAL_INPUT_CHANNELS']
+    if not driver or not input_channels:
         return
     current_inputs = driver.read_all_inputs()
     if current_inputs is None:
         return
-    if current_inputs != last_input_state:
+    if last_input_state is None or any(current_inputs[i] != last_input_state[i] for i in input_channels):
         if DEBUG:
             print("Input state changed, publishing updates")
-        for i in range(len(current_inputs)):
+        for i in input_channels:
             if current_inputs[i] is None:
                 continue
             channel = i + 1
@@ -510,27 +602,36 @@ def main():
     global driver, mqtt, eeprom, buffer, analog_driver, iso1211_driver
     try:
         # Initialize I2C and EEPROM (EEPROM is optional — continue without it)
-        i2c = machine.I2C(config_dict['I2C_BUS_ID'], scl=machine.Pin(config_dict['I2C_SCL_PIN']), sda=machine.Pin(config_dict['I2C_SDA_PIN']), freq=400000)
+        i2c = _initialize_i2c()
         print("IoTflow script started")
         try:
             eeprom = EEPROM(i2c, EEPROM_ADDR)
         except RuntimeError as e:
             eeprom = None
             print(f"Warning: {e}")
-            try:
-                print("I2C scan:", [hex(a) for a in i2c.scan()])
-            except Exception:
-                pass
+            if not (_is_combo2() and config_dict['HARDWARE_MODE'] == 'gpio'):
+                try:
+                    print("I2C scan:", [hex(a) for a in i2c.scan()])
+                except Exception:
+                    pass
             print("Continuing without EEPROM (config.py defaults; latching-relay state will not persist)")
 
         # Read EEPROM configuration and update config_dict
         eeprom_config = read_eeprom_config() if eeprom else None
         if eeprom_config:
-            update_config(eeprom_config)
+            if eeprom_config['mezzanine_type'].strip() == COMBO2:
+                # Restore settings now; main initializes the drivers below.
+                config_dict.update(_build_runtime_config(eeprom_config))
+                i2c = _initialize_i2c()
+            else:
+                # Preserve existing boards' early initialization before Wi-Fi.
+                update_config(eeprom_config)
             time.sleep(1)  # 1s delay for balance
             print("Loaded configuration from EEPROM")
         else:
             print("Failed to read EEPROM configuration, using config.py defaults")
+            if _is_combo2():
+                _validate_combo2(config_dict['HARDWARE'], config_dict['PIN_CONFIG'], config_dict['channels'])
 
         if not config_dict['WIFI_SSID']:
             print("No Wi-Fi SSID configured, skipping Wi-Fi connect")
@@ -542,21 +643,10 @@ def main():
         iso1211_channel_numbers = _build_iso1211_channel_set(config_dict.get('channels', []))
 
         # Initialize Wi-Fi, IotDriver, and MqttManager
-        driver = IotDriver(**_iot_driver_kwargs(iso1211_channel_numbers))
+        driver = IotDriver(**_build_iot_driver_kwargs(iso1211_channel_numbers))
         restore_octal3_output_states(publish=False)
         
-        # Build config for AnalogDriver with required fields
-        analog_config = {
-            'mezzanine_type': config_dict.get('MEZZANINE_TYPE', ''),
-            'channels': config_dict.get('channels', []),
-            'hardware': {
-                'adc_i2c_addrs': config_dict.get('ADC_I2C_ADDRS', []),
-                'adc_sampling_rate': config_dict.get('ADC_SAMPLING_RATE', 128),
-            }
-        }
-        
-        # Initialize AnalogDriver
-        analog_driver = AnalogDriver(i2c, analog_config)
+        analog_driver = _initialize_analog_driver(i2c)
                          
         analog_driver.print_channel_configs()
 
@@ -623,6 +713,8 @@ def main():
                                         else:
                                             send_data_back({"error": "Failed to read or unpack EEPROM data"})
                                     else:
+                                        if data.get('mezzanine_type', '').strip() == COMBO2:
+                                            _validate_combo2(data['hardware'], int(data['pin_config'], 2), data['channels'])
                                         packed = pack_config(data)
                                         if DEBUG:
                                             print("Packed size:", len(packed), "bytes")

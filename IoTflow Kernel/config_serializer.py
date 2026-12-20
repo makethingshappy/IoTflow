@@ -43,6 +43,34 @@ import struct
 # read the rest of the config, then append a full-byte GPIO map.
 GPIO_EXT_MAGIC = b"GP"
 GPIO_HOST_PIN_COUNT = 8
+ADC_EXT_MAGIC = b"AD"
+ADC_TYPES = ("TLA2022", "ADS1100", "ADS1115", "MCP3421", "MCP3423", "ADS7828", "LTC2309")
+COMBO2 = "IoTextra Combo2"
+DEFAULT_MUX_SETTLE_MS = 30
+
+
+def default_adc_type(mezzanine):
+    if mezzanine == COMBO2:
+        return 3
+    if mezzanine in ("IoTextra Analog 3", "IoTextra Analog V3"):
+        return 5
+    if mezzanine in ("IoTextra Analog", "IoTextra Analog 2", "IoTextra Combo"):
+        return 2
+    return None
+
+
+def resolve_adc_type(mezzanine, adc_type):
+    """Keep the old ADS1115 fallback for custom boards, never for explicit types."""
+    expected = default_adc_type(mezzanine)
+    if expected is None:
+        expected = 2
+    if adc_type is None:
+        return expected
+    if type(adc_type) is not int or not 0 <= adc_type < len(ADC_TYPES):
+        raise ValueError("Invalid ADC type")
+    if adc_type != expected:
+        raise ValueError("Unsupported ADC for {}: {}".format(mezzanine, ADC_TYPES[adc_type]))
+    return adc_type
 
 # ----------------------------
 # Helpers
@@ -123,6 +151,8 @@ def _unpack_gpio_extension(buf: bytes, offset: int):
 
 def pack_config(cfg: dict) -> bytes:
     out = bytearray()
+    mezzanine = cfg["mezzanine_type"].strip()
+    combo2 = mezzanine == COMBO2
 
     # module & mezzanine
     out += pack_string(cfg["module_type"])
@@ -164,8 +194,13 @@ def pack_config(cfg: dict) -> bytes:
             out += struct.pack(">H", shunt)
         if ch_fields_mask & 0x08:
             # 2-byte fixed point
-            offset_val = int(ch["adc_offset"] * 1000)
-            out += struct.pack(">H", offset_val)
+            if combo2:
+                offset_val = round(ch["adc_offset"] * 1000)
+                if not -32768 <= offset_val <= 32767:
+                    raise ValueError("Combo2 offset outside signed milliscale range")
+                out += struct.pack(">h", offset_val)
+            else:
+                out += struct.pack(">H", int(ch["adc_offset"] * 1000))
         #   0x10 fgnd_gpio  -> ISO1211 sampled-mode DI
         #   0x20 out_gpio   -> ISO1211 sampled-mode DI
         if ch_fields_mask & 0x10:
@@ -212,7 +247,7 @@ def pack_config(cfg: dict) -> bytes:
         out += struct.pack("B", int(addr, 16))
 
     # ADC sampling rate (Hz) as 2-byte unsigned (big-endian). Optional.
-    out += struct.pack(">H", int(hw.get("adc_sampling_rate", 0)))
+    out += struct.pack(">H", int(hw.get("adc_sampling_rate", 4 if combo2 else 0)))
 
     # pin config + status interval (1 byte interval)
     out += struct.pack("BB", int(cfg["pin_config"], 2), min(cfg["status_update_interval_s"], 255))
@@ -221,6 +256,15 @@ def pack_config(cfg: dict) -> bytes:
     # Appended after the legacy payload so older unpackers ignore it.
     out += GPIO_EXT_MAGIC
     out += _pack_full_gpio_bytes(gpio_pins)
+
+    # Optional suffix, never inserted into the legacy fields or the GP trailer.
+    if combo2 or hw.get("adc_type") is not None:
+        adc_type = resolve_adc_type(mezzanine, hw.get("adc_type"))
+        settle = hw.get("mux_settle_ms", DEFAULT_MUX_SETTLE_MS) if combo2 else 0
+        if type(settle) is not int or not 0 <= settle <= 65535:
+            raise ValueError("Invalid mux_settle_ms")
+        out += ADC_EXT_MAGIC
+        out += struct.pack(">BH", adc_type, settle)
 
     return bytes(out)
 
@@ -235,6 +279,8 @@ def unpack_config(buf: bytes) -> dict:
     # module + mezzanine
     cfg["module_type"], offset = unpack_string(buf, offset)
     cfg["mezzanine_type"], offset = unpack_string(buf, offset)
+    mezzanine = cfg["mezzanine_type"].strip()
+    combo2 = mezzanine == COMBO2
 
     # channels
     num_channels = buf[offset]; offset += 1
@@ -247,7 +293,7 @@ def unpack_config(buf: bytes) -> dict:
         ch = {
             "name": name,
             "channel_type": str(ch_type),
-            "interface_type": str(if_type),
+            "interface_type": "01" if combo2 and if_type == 1 else str(if_type),
             "channel_number": ch_num,
             "actions": actions
         }
@@ -265,7 +311,7 @@ def unpack_config(buf: bytes) -> dict:
             ch["shunt_resistance"] = shunt
             offset += 2
         if ch_fields_mask & 0x08:
-            offset_val = struct.unpack_from(">H", buf, offset)[0] / 1000.0
+            offset_val = struct.unpack_from(">h" if combo2 else ">H", buf, offset)[0] / 1000.0
             ch["adc_offset"] = offset_val
             offset += 2
         #   0x10 fgnd_gpio  -> ISO1211 sampled-mode DI
@@ -339,5 +385,17 @@ def unpack_config(buf: bytes) -> dict:
     gpio_ext, offset = _unpack_gpio_extension(buf, offset)
     if gpio_ext is not None:
         cfg["hardware"]["gpio_host_pins"] = gpio_ext
+
+    adc_type = default_adc_type(mezzanine)
+    settle = DEFAULT_MUX_SETTLE_MS
+    if buf[offset:offset + 2] == ADC_EXT_MAGIC:
+        if offset + 5 > len(buf):
+            raise ValueError("Truncated ADC extension")
+        adc_type, settle = struct.unpack_from(">BH", buf, offset + 2)
+        resolve_adc_type(mezzanine, adc_type)
+    if adc_type is not None:
+        cfg["hardware"]["adc_type"] = adc_type
+    if combo2:
+        cfg["hardware"]["mux_settle_ms"] = settle
 
     return cfg

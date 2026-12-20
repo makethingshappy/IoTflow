@@ -49,11 +49,17 @@ DIGITAL_INTERFACE_LABELS: Dict[str, str] = {
     "12": "GPIO + I2C via TCA9534",
 }
 
+COMBO2 = "IoTextra Combo2"
+COMBO2_RATES = {240: 12, 60: 14, 15: 16, 4: 18}
+COMBO2_GAIN = 0.2048
+ADC_TYPES = ("TLA2022", "ADS1100", "ADS1115", "MCP3421", "MCP3423", "ADS7828", "LTC2309")
+
 ANALOG_INTERFACE_LABELS: Dict[str, str] = {
     "01": "IoTextra Analog",
     "21": "IoTextra Combo",
     "02": "IoTextra Analog 2",
     "03": "IoTextra Analog 3",
+    "22": COMBO2,
 }
 
 # Map common mezzanine names to their typical ADC count (used for analog modules)
@@ -62,6 +68,7 @@ MEZZANINE_ADC_COUNT: Dict[str, int] = {
     "IoTextra Combo": 1,
     "IoTextra Analog 2": 2,
     "IoTextra Analog 3": 1,
+    COMBO2: 1,
 }
 
 CHANNEL_TYPE_LABELS: Dict[str, str] = {
@@ -87,6 +94,8 @@ ANALOG_RANGE_LOOKUP: Dict[str, str] = {code: label for code, label in ANALOG_MEA
 
 DIGITAL_INTERFACE_CODES = set(DIGITAL_INTERFACE_LABELS.keys())
 ANALOG_INTERFACE_CODES = set(ANALOG_INTERFACE_LABELS.keys())
+LEGACY_ANALOG_CODES = [code for code in ANALOG_INTERFACE_LABELS if code != "22"]
+COMBO2_RANGES = [(code, label) for code, label in ANALOG_MEASUREMENT_RANGES if not int(code, 2) & 0x80]
 
 # Mezzanines that do NOT support configurable ADC sampling rate
 UNCONFIGURABLE_ADC_SAMPLING_RATE_MEZZANINES = {
@@ -251,6 +260,8 @@ class Channel:
 
             if self.measurement_range not in ANALOG_RANGE_LOOKUP:
                 raise ValueError("Analog channels require a valid measurement range code")
+            if self.interface_type == "22" and int(self.measurement_range, 2) & 0x80:
+                raise ValueError("Combo2 does not support bipolar ranges")
 
             # Validate optional per-channel ADC calibration values
             if self.adc_hardware_gain is not None:
@@ -352,6 +363,8 @@ class HardwareConfig:
     adc_sampling_rate: int = 128  # In SPS (one of keys from ADC_SAMPLING_RATES)
     # GPIO configuration
     gpio_host_pins: Dict[int, int] = None
+    adc_type: Optional[int] = None
+    mux_settle_ms: Optional[int] = None
     
     def __post_init__(self):
         if self.adc_i2c_addresses is None:
@@ -368,6 +381,26 @@ class HardwareConfig:
                 7: 18,  # AP6
                 8: 19,  # AP7
             }
+
+    def validate_combo2(self):
+        if self.mode not in ("i2c", "gpio"):
+            raise ValueError("Invalid Combo2 output mode")
+        if self.mode == "i2c":
+            addr = int(self.i2c_device_addr, 16)
+            if not (0x20 <= addr <= 0x27 or 0x38 <= addr <= 0x3F):
+                raise ValueError("Expected a TCA9534 or TCA9534A address")
+        if self.num_of_adcs != 1 or self.adc_i2c_addresses != {1: "0x68"} or self.adc_type != 3:
+            raise ValueError("Combo2 requires one MCP3421 (type 3) at 0x68")
+        if type(self.adc_sampling_rate) is not int or self.adc_sampling_rate not in COMBO2_RATES:
+            raise ValueError("Invalid MCP3421 sampling rate")
+        if type(self.mux_settle_ms) is not int or not 0 <= self.mux_settle_ms <= 65535:
+            raise ValueError("Invalid Combo2 mux settling time")
+        if set(self.gpio_host_pins) != set(range(1, 9)):
+            raise ValueError("Combo2 requires all eight HOST positions")
+        pins = [self.i2c_sda_pin, self.i2c_scl_pin]
+        pins.extend(self.gpio_host_pins[i] for i in range(3, 9 if self.mode == "gpio" else 5))
+        if any(type(p) is not int or not 0 <= p <= 255 for p in pins) or len(set(pins)) != len(pins):
+            raise ValueError("Invalid or conflicting I2C, mux or output GPIOs")
 
 @dataclass
 class Configuration:
@@ -425,6 +458,37 @@ class Configuration:
         except ValueError:
             raise ValueError("Invalid pin configuration format")
 
+    def validate_adc_config(self):
+        """Check again before export: the interactive editor mutates channels."""
+        hw = self.hardware
+        if hw.adc_type is not None:
+            expected = 5 if self.mezzanine_type in UNCONFIGURABLE_ADC_SAMPLING_RATE_MEZZANINES else 2
+            if self.mezzanine_type == COMBO2:
+                expected = 3
+            if type(hw.adc_type) is not int or hw.adc_type != expected:
+                raise ValueError("Unsupported ADC type for this mezzanine")
+        if self.mezzanine_type != COMBO2:
+            if any(ch.interface_type == "22" for ch in self.channels):
+                raise ValueError("Interface 22 is reserved for Combo2")
+            return
+
+        hw.validate_combo2()
+        if self.pin_config != "0b00001111" or sorted(c.channel_number for c in self.channels) != list(range(8)):
+            raise ValueError("Combo2 requires all eight channels and pin_config 0b00001111")
+        output_interface = "11" if hw.mode == "i2c" else "01"
+        for ch in self.channels:
+            if ch.channel_number < 4:
+                if (ch.channel_type, ch.interface_type, ch.actions) != ("2", "22", 0):
+                    raise ValueError("Combo2 CH1–4 must be read-only analog inputs")
+                if ch.measurement_range not in ANALOG_RANGE_LOOKUP or int(ch.measurement_range, 2) & 0x80:
+                    raise ValueError("Combo2 requires unipolar ranges")
+                if not (abs(ch.adc_hardware_gain - COMBO2_GAIN) < 1e-7 and
+                        abs(ch.shunt_resistance - DEFAULT_SHUNT_RESISTANCE) < 1e-7 and
+                        -32.768 <= ch.adc_offset <= 32.767):
+                    raise ValueError("Invalid Combo2 gain, shunt or offset")
+            elif (ch.channel_type, ch.interface_type, ch.actions) != ("1", output_interface, 1):
+                raise ValueError("Combo2 CH5–8 must be writable outputs matching hardware mode")
+
 class Configurator:
     """Main configuration tool"""
     
@@ -444,12 +508,12 @@ class Configurator:
         
         while True:
             try:
-                choice = int(input("\nSelect module type (1-3): ")) - 1
+                choice = int(input(f"\nSelect module type (1-{len(ModuleType)}): ")) - 1
                 if 0 <= choice < len(ModuleType):
                     module_type = list(ModuleType)[choice].value
                     break
                 else:
-                    print("Invalid choice. Please select 1-3.")
+                    print(f"Invalid choice. Please select 1-{len(ModuleType)}.")
             except ValueError:
                 print("Please enter a valid number.")
 
@@ -473,6 +537,7 @@ class Configurator:
                 "IoTextra Combo",
                 "IoTextra Analog 2",
                 "IoTextra Analog 3",
+                COMBO2,
             ]
         else:
             mezzanine_menu = [
@@ -511,7 +576,14 @@ class Configurator:
             mezzanine_type=mezzanine_type,
         )
 
-        if is_octal3_mezzanine(mezzanine_type):
+        if mezzanine_type == COMBO2:
+            self.is_analog_module = True
+            if module_type == ModuleType.IOTSMART_ESP32S3.value:
+                # IoTsmart ESP32-S3 v1.02 HOST AP0–AP7, not MCU pad numbers.
+                self.config.hardware.i2c_sda_pin = 16
+                self.config.hardware.i2c_scl_pin = 15
+                self.config.hardware.gpio_host_pins = dict(enumerate((8, 9, 10, 11, 4, 5, 6, 7), 1))
+        elif is_octal3_mezzanine(mezzanine_type):
             self.config.pin_config = "0b11110000"
             self.config.hardware.mode = HardwareMode.I2C.value
             print("\nIoTextra Octal3 defaults applied:")
@@ -536,7 +608,15 @@ class Configurator:
         self.configure_mqtt()
         
         # Configure hardware settings
-        self.configure_hardware()
+        while True:
+            self.configure_hardware()
+            if mezzanine_type != COMBO2:
+                break
+            try:
+                self.config.hardware.validate_combo2()
+                break
+            except ValueError as exc:
+                print(exc)
         
         # Configure pin configuration
         self.configure_pin_config()
@@ -598,9 +678,13 @@ class Configurator:
     def configure_hardware(self):
         """Configure hardware settings"""
         print(f"\n=== Hardware Configuration ===")
+        combo2 = self.config.mezzanine_type == COMBO2
+        hw = self.config.hardware
+        if combo2:
+            print("Select output mode. The MCP3421 always uses I2C; AP2/AP3 select the mux.")
         
         # Hardware Mode
-        if self.is_analog_module:
+        if self.is_analog_module and not combo2:
             print("Analog input mezzanines require I2C mode. Setting hardware mode to I2C.")
             self.config.hardware.mode = HardwareMode.I2C.value
         elif uses_latching_relays(self.config.mezzanine_type):
@@ -626,7 +710,7 @@ class Configurator:
                 else:
                     print("Please select 1 or 2")
         
-        if self.config.hardware.mode == "i2c":
+        if combo2 or hw.mode == "i2c":
             # I2C Configuration
             print("\nI2C Configuration:")
             
@@ -639,23 +723,23 @@ class Configurator:
                     print("Invalid bus ID, using default: 0")
             
             # I2C SDA Pin
-            sda_input = input("I2C SDA Pin (default: 20): ").strip()
+            sda_input = input(f"I2C SDA Pin (default: {hw.i2c_sda_pin}): ").strip()
             if sda_input:
                 try:
                     self.config.hardware.i2c_sda_pin = int(sda_input)
                 except ValueError:
-                    print("Invalid SDA pin, using default: 20")
+                    print(f"Invalid SDA pin, using default: {hw.i2c_sda_pin}")
             
             # I2C SCL Pin
-            scl_input = input("I2C SCL Pin (default: 21): ").strip()
+            scl_input = input(f"I2C SCL Pin (default: {hw.i2c_scl_pin}): ").strip()
             if scl_input:
                 try:
                     self.config.hardware.i2c_scl_pin = int(scl_input)
                 except ValueError:
-                    print("Invalid SCL pin, using default: 21")
+                    print(f"Invalid SCL pin, using default: {hw.i2c_scl_pin}")
             
             # I2C Device Address
-            while True:
+            while hw.mode == "i2c":
                 device_addr = input("I2C I/O Expander Device Address (hex, default: 0x3f or 0x27): ").strip()
                 if not device_addr:
                     device_addr = "0x3f"
@@ -692,7 +776,22 @@ class Configurator:
                     print("Invalid size, using default: 1024")
         
         # ADC Configuration (for analog modules)
-        if self.is_analog_module:
+        if combo2:
+            hw.adc_type = 3
+            hw.num_of_adcs = 1
+            hw.adc_i2c_addresses = {1: "0x68"}
+            print("MCP3421 at 0x68: 240/12-bit, 60/14-bit, 15/16-bit, 4/18-bit (3.75 SPS)")
+            while True:
+                try:
+                    rate = int(input("ADC SPS (default 4): ").strip() or "4")
+                    settle = int(input("Mux settle ms (default 30): ").strip() or "30")
+                    if rate in COMBO2_RATES and 0 <= settle <= 65535:
+                        hw.adc_sampling_rate, hw.mux_settle_ms = rate, settle
+                        break
+                except ValueError:
+                    pass
+                print("Use 240, 60, 15 or 4 SPS and 0–65535 ms.")
+        elif self.is_analog_module:
             # Determine ADC count based on mezzanine type if known, otherwise ask user
             num_adcs = MEZZANINE_ADC_COUNT.get(self.config.mezzanine_type, 0)
             if num_adcs == 0:
@@ -772,6 +871,8 @@ class Configurator:
         
         # GPIO Host Pins (always configurable)
         print("\nGPIO Host Pin Configuration:")
+        if combo2:
+            print("HOST 3/4: AP2/A0 and AP3/A1 mux. HOST 5–8: RL1, RL2, DO1, DO2 in GPIO mode.")
         if uses_latching_relays(self.config.mezzanine_type):
             roles = latching_host_pin_roles(self.config.mezzanine_type)
             print(f"{self.config.mezzanine_type} uses HOST connector positions (Kernel remaps them):")
@@ -810,6 +911,10 @@ class Configurator:
     
     def configure_pin_config(self):
         """Configure pin configuration (input/output)"""
+        if self.config.mezzanine_type == COMBO2:
+            self.config.pin_config = "0b00001111"
+            print("Combo2: P0–P3 high impedance, P4–P7 RL1/RL2/DO1/DO2 (active low).")
+            return
         if self.is_analog_module:
             print(f"\n=== Pin Configuration ===")
             print("Analog input mezzanines don't use digital pin configuration.")
@@ -958,8 +1063,45 @@ class Configurator:
         ]
         print(f"Applied Octal4 defaults: DIN1-4 ({iface_label} read) + Relay 1-4 ({iface_label} write).")
 
+    def configure_combo2_channels(self):
+        """The eight physical roles are fixed. Only labels, ranges and offsets vary."""
+        if not self.config.channels:
+            iface = "11" if self.config.hardware.mode == "i2c" else "01"
+            self.config.channels = [
+                Channel(f"AIN{i}", "2", "22", i, 0, "0b00000011",
+                        COMBO2_GAIN, DEFAULT_SHUNT_RESISTANCE, DEFAULT_ADC_OFFSET)
+                for i in range(4)
+            ] + [
+                Channel(name, "1", iface, i, 1)
+                for i, name in enumerate(("Relay 1", "Relay 2", "DO1", "DO2"), 4)
+            ]
+        while True:
+            self.view_channels()
+            choice = input("Edit Combo2 channel # (1–8, Enter to finish): ").strip()
+            if not choice:
+                return
+            if choice not in ("1", "2", "3", "4", "5", "6", "7", "8"):
+                continue
+            ch = self.config.channels[int(choice) - 1]
+            name = input("New name (up to 8 characters, Enter to keep): ").strip()
+            if len(name) > 8:
+                print("Name too long.")
+                continue
+            ch.name = name or ch.name
+            if ch.channel_type == "2":
+                ch.measurement_range = self.prompt_measurement_range(ch.measurement_range)
+                try:
+                    offset = float(input("Offset in V or mA (Enter to keep): ").strip() or ch.adc_offset)
+                    if not -32.768 <= offset <= 32.767:
+                        raise ValueError
+                    ch.adc_offset = offset
+                except ValueError:
+                    print("Invalid offset, keeping previous value.")
+
     def configure_channels(self):
         """Configure channels for the node"""
+        if self.config.mezzanine_type == COMBO2:
+            return self.configure_combo2_channels()
         max_channels = self.config.get_max_channels()
         print(f"\n=== Configuring Channels ===")
         print(f"Maximum {max_channels} channels allowed for {self.config.mezzanine_type}. Current: {len(self.config.channels)}")
@@ -999,21 +1141,22 @@ class Configurator:
     def prompt_measurement_range(self, current: Optional[str] = None) -> str:
         """Prompt the user to select an analog measurement range."""
         print("\nSelect measurement range for this analog channel:")
-        for idx, (code, label) in enumerate(ANALOG_MEASUREMENT_RANGES, 1):
+        ranges = COMBO2_RANGES if self.config.mezzanine_type == COMBO2 else ANALOG_MEASUREMENT_RANGES
+        for idx, (code, label) in enumerate(ranges, 1):
             marker = " (current)" if code == current else ""
             print(f"{idx}. {label} [{code}]{marker}")
 
         while True:
-            choice = input("Select range (1-{}): ".format(len(ANALOG_MEASUREMENT_RANGES))).strip()
+            choice = input("Select range (1-{}): ".format(len(ranges))).strip()
             try:
                 idx = int(choice) - 1
-                if 0 <= idx < len(ANALOG_MEASUREMENT_RANGES):
-                    selected = ANALOG_MEASUREMENT_RANGES[idx][0]
+                if 0 <= idx < len(ranges):
+                    selected = ranges[idx][0]
                     print(f"Measurement range set to {ANALOG_RANGE_LOOKUP[selected]} ({selected})")
                     return selected
             except ValueError:
                 pass
-            print(f"Please select a value between 1 and {len(ANALOG_MEASUREMENT_RANGES)}.")
+            print(f"Please select a value between 1 and {len(ranges)}.")
 
     def add_channel(self):
         """Add a new channel"""
@@ -1131,18 +1274,18 @@ class Configurator:
             else:
                 # Allow manual selection if configuration was switched after creation
                 print("Analog interface types available:")
-                for idx, (code, label) in enumerate(((code, ANALOG_INTERFACE_LABELS[code]) for code in ANALOG_INTERFACE_LABELS), 1):
-                    print(f"{idx}. {label} ({code})")
+                for idx, code in enumerate(LEGACY_ANALOG_CODES, 1):
+                    print(f"{idx}. {ANALOG_INTERFACE_LABELS[code]} ({code})")
                 while True:
                     try:
                         choice = int(input("Select analog interface type: ")) - 1
-                        codes = list(ANALOG_INTERFACE_LABELS.keys())
+                        codes = LEGACY_ANALOG_CODES
                         if 0 <= choice < len(codes):
                             interface_type = codes[choice]
                             break
                     except ValueError:
                         pass
-                    print(f"Please select 1-{len(ANALOG_INTERFACE_LABELS)}.")
+                    print(f"Please select 1-{len(LEGACY_ANALOG_CODES)}.")
 
         # Channel number selection
         used_numbers = [ch.channel_number for ch in self.config.channels]
@@ -1613,7 +1756,7 @@ class Configurator:
                 elif action == "2":
                     if self.is_analog_module:
                         print("Analog interface types available:")
-                        codes = list(ANALOG_INTERFACE_LABELS.keys())
+                        codes = LEGACY_ANALOG_CODES
                         for idx, code in enumerate(codes, 1):
                             label = ANALOG_INTERFACE_LABELS[code]
                             marker = " (current)" if channel.interface_type == code else ""
@@ -1743,9 +1886,11 @@ class Configurator:
                 if getattr(channel, 'adc_hardware_gain', None) is not None:
                     details.append(f"K={channel.adc_hardware_gain}")
                 if getattr(channel, 'shunt_resistance', None) is not None:
-                    details.append(f"Rs={channel.shunt_resistance}Ω")
+                    unit = "kΩ" if channel.interface_type == "22" else "Ω"
+                    details.append(f"Rs={channel.shunt_resistance}{unit}")
                 if getattr(channel, 'adc_offset', None) is not None:
-                    details.append(f"Offset={channel.adc_offset}V")
+                    unit = "mA" if channel.interface_type == "22" and int(channel.measurement_range, 2) & 32 else "V"
+                    details.append(f"Offset={channel.adc_offset}{unit}")
                 if details:
                     range_desc = f"{range_desc} ({', '.join(details)})"
             print(
@@ -1753,6 +1898,25 @@ class Configurator:
                 f"{interface_desc:<20} {channel.channel_number:<7} {actions_desc:<12} {range_desc:<20}"
             )
     
+    def _export_hardware(self):
+        self.config.validate_adc_config()
+        hw = asdict(self.config.hardware)
+        for key in ("adc_type", "mux_settle_ms"):
+            if hw[key] is None:
+                del hw[key]
+        if not mezzanine_supports_configurable_adc_sampling_rate(self.config.mezzanine_type):
+            hw.pop("adc_sampling_rate", None)
+        addresses = hw.pop("adc_i2c_addresses")
+        if isinstance(addresses, dict):
+            addresses = [addresses[i] for i in sorted(addresses)]
+        addresses = [addr for addr in addresses if addr]
+        if addresses:
+            hw["adc_i2c_addrs"] = addresses
+        if self.config.mezzanine_type == COMBO2:
+            # EEPROM readback uses JSON string keys even for freshly created maps.
+            hw["gpio_host_pins"] = {str(k): v for k, v in hw["gpio_host_pins"].items()}
+        return hw
+
     def save_config(self, filename: str = None):
         """Save configuration to JSON file"""
         if not self.config:
@@ -1768,27 +1932,7 @@ class Configurator:
             filename += '.json'
         
         try:
-            # Convert configuration to dictionary
-            hardware_dict = asdict(self.config.hardware)
-
-            # Some mezzanines have fixed/unconfigurable sampling rate; omit from saved JSON
-            if not mezzanine_supports_configurable_adc_sampling_rate(self.config.mezzanine_type):
-                hardware_dict.pop('adc_sampling_rate', None)
-            
-            # Convert ADC addresses dictionary to a list for JSON compatibility
-            # JSON will include 'adc_i2c_addrs': [addr1, addr2, ...] if any addresses are present
-            adc_addrs = hardware_dict.pop('adc_i2c_addresses', {})
-            addrs_list = []
-            if isinstance(adc_addrs, dict):
-                # Build ordered list by ADC number
-                for i in sorted(adc_addrs.keys()):
-                    if adc_addrs[i]:
-                        addrs_list.append(adc_addrs[i])
-            elif isinstance(adc_addrs, list):
-                addrs_list = [a for a in adc_addrs if a]
-
-            if addrs_list:
-                hardware_dict['adc_i2c_addrs'] = addrs_list
+            hardware_dict = self._export_hardware()
             
             config_dict = {
                 'module_type': self.config.module_type,
@@ -1863,6 +2007,15 @@ class Configurator:
 
             # Process hardware config to convert ADC addresses from JSON formats to internal dictionary
             hardware_data = config_dict['hardware'].copy()
+            combo2 = config_dict['mezzanine_type'] == COMBO2
+            if combo2:
+                hardware_data.setdefault('adc_type', 3)
+                hardware_data.setdefault('adc_sampling_rate', 4)
+                hardware_data.setdefault('mux_settle_ms', 30)
+                hardware_data.setdefault('num_of_adcs', 1)
+                hardware_data['gpio_host_pins'] = {
+                    int(key): pin for key, pin in hardware_data['gpio_host_pins'].items()
+                }
 
             # If a new-style list is present (adc_i2c_addrs), convert to dict {1: addr, 2: addr}
             if 'adc_i2c_addrs' in hardware_data:
@@ -1905,7 +2058,8 @@ class Configurator:
             for ch in channels:
                 if ch.channel_type == ChannelType.ANALOG_INT.value:
                     if ch.adc_hardware_gain is None:
-                        ch.adc_hardware_gain = hw_gain if hw_gain is not None else DEFAULT_ADC_HARDWARE_GAIN
+                        default_gain = COMBO2_GAIN if combo2 else DEFAULT_ADC_HARDWARE_GAIN
+                        ch.adc_hardware_gain = hw_gain if hw_gain is not None else default_gain
                     if ch.shunt_resistance is None:
                         ch.shunt_resistance = hw_shunt if hw_shunt is not None else DEFAULT_SHUNT_RESISTANCE
                     if ch.adc_offset is None:
@@ -1914,7 +2068,7 @@ class Configurator:
             # Construct Configuration without a top-level interface_type; channel
             # objects contain per-channel interface codes. Determine whether this
             # is an analog mezzanine from mezzanine_type or channel contents.
-            self.config = Configuration(
+            loaded = Configuration(
                 module_type=config_dict['module_type'],
                 mezzanine_type=config_dict['mezzanine_type'],
                 channels=channels,
@@ -1925,6 +2079,8 @@ class Configurator:
                 status_update_interval_s=config_dict['status_update_interval_s']
             )
 
+            loaded.validate_adc_config()
+            self.config = loaded
             self.is_analog_module = (
                 (self.config.mezzanine_type in MEZZANINE_ADC_COUNT and MEZZANINE_ADC_COUNT[self.config.mezzanine_type] > 0)
                 or any(ch.channel_type == ChannelType.ANALOG_INT.value for ch in channels)
@@ -1983,6 +2139,12 @@ class Configurator:
         if self.config.hardware.num_of_adcs > 0:
             print(f"\nADC Configuration:")
             print(f"Number of ADCs: {self.config.hardware.num_of_adcs}")
+            hw = self.config.hardware
+            if hw.adc_type is not None:
+                print(f"ADC type: {hw.adc_type} ({ADC_TYPES[hw.adc_type]})")
+            if self.config.mezzanine_type == COMBO2:
+                print(f"{COMBO2_RATES[hw.adc_sampling_rate]} bit, {hw.adc_sampling_rate} SPS, "
+                      f"mux settle: {hw.mux_settle_ms} ms")
             for adc_num in sorted(self.config.hardware.adc_i2c_addresses.keys()):
                 print(f"  ADC {adc_num} I2C Address: {self.config.hardware.adc_i2c_addresses[adc_num]}")
         
@@ -2020,6 +2182,12 @@ class Configurator:
             print("No configuration loaded. Please create or load one first.")
             return False
 
+        try:
+            hardware_dict = self._export_hardware()
+        except (TypeError, ValueError) as exc:
+            print(f"Invalid configuration: {exc}")
+            return False
+
         if uses_latching_relays(self.config.mezzanine_type):
             print(
                 f"Note: Kernel reserves EEPROM 0x{EEPROM_OCTAL3_STATE_ADDR:03X}-0x3FF "
@@ -2037,26 +2205,6 @@ class Configurator:
             return False
 
         try:
-            # Serialize configuration to JSON
-            hardware_dict = asdict(self.config.hardware)
-
-            # Some mezzanines have fixed/unconfigurable sampling rate; omit from transmitted JSON
-            if not mezzanine_supports_configurable_adc_sampling_rate(self.config.mezzanine_type):
-                hardware_dict.pop('adc_sampling_rate', None)
-            
-            # Convert ADC addresses dictionary to a list for JSON compatibility
-            adc_addrs = hardware_dict.pop('adc_i2c_addresses', {})
-            addrs_list = []
-            if isinstance(adc_addrs, dict):
-                for i in sorted(adc_addrs.keys()):
-                    if adc_addrs[i]:
-                        addrs_list.append(adc_addrs[i])
-            elif isinstance(adc_addrs, list):
-                addrs_list = [a for a in adc_addrs if a]
-
-            if addrs_list:
-                hardware_dict['adc_i2c_addrs'] = addrs_list
-            
             # Build channels list similarly to save_config (clean digital/None-only fields)
             channels_list = []
             for ch in self.config.channels:
@@ -2096,6 +2244,7 @@ class Configurator:
             serial_connection.flush()
             print(f"Configuration sent to Pi on {port}")
             print("Please wait 20 seconds...")
+            combo2 = self.config.mezzanine_type == COMBO2
             # Wait for and read response
             buffer = ""
             timeout = 20  # Wait up to 20 seconds for a response
@@ -2111,11 +2260,26 @@ class Configurator:
                         json_str = buffer[start:end]
                         try:
                             received_data = json.loads(json_str)
+                            if combo2:
+                                restored = received_data.get("hardware", {})
+                                fields = ("mode", "adc_type", "adc_sampling_rate", "mux_settle_ms",
+                                          "adc_i2c_addrs", "gpio_host_pins")
+                                if (received_data.get("mezzanine_type") != COMBO2 or
+                                        received_data.get("pin_config") != self.config.pin_config or
+                                        any(restored.get(k) != config_dict["hardware"][k] for k in fields)):
+                                    print("Combo2 EEPROM readback mismatch. Check the installed Kernel version.")
+                                    return False
                             print("Received data:", received_data)
                         except json.JSONDecodeError as e:
                             print("Failed to parse response JSON:", e)
+                            if combo2:
+                                return False
                         buffer = buffer[end + len("<END>"):]  # Clear processed part
                         break
+            else:
+                if combo2:
+                    print("No Combo2 EEPROM readback received.")
+                    return False
             return True
         except Exception as e:
             print(f"Error sending configuration: {e}")

@@ -57,6 +57,8 @@ HARDWARE_MODE = "i2c" # either "i2c" or "gpio"
 
 # Hardware Configuration
 # I2C mode Configuration
+# For IoTsmart ESP32-S3 v1.02 set SDA=16, SCL=15 here before reading EEPROM.
+# GPIO11 is AP3 (mux A1) on that host, not SDA.
 I2C_BUS_ID = 0     
 I2C_SDA_PIN = 11 
 I2C_SCL_PIN = 12
@@ -81,6 +83,11 @@ EEPROM_OCTAL3_STATE_SIZE = 16
 
 ADC_I2C_ADDRS = [0x49, 0x4B]  # use a list for multiple ADCs
 ADC_SAMPLING_RATE = 128        # ADC SPS
+ADC_TYPE = None                # Infer from MEZZANINE_TYPE
+MUX_SETTLE_MS = 30
+# Combo2: type 3, [0x68], 4 SPS (18 bit), PIN_CONFIG = 0x0F.
+# IoTsmart ESP32-S3 v1.02: AP0..AP7 = 8, 9, 10, 11, 4, 5, 6, 7.
+# HOST positions 3/4 (mux AP2/AP3) are GPIO 10/11.
 
 # Voltage Ranges
 # | Binary Code  | Range   | Polarity |
